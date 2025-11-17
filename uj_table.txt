@@ -1,0 +1,334 @@
+-- User Journey Table
+
+-- retained users
+with retained_ as (
+	select 
+		guid 
+		, date
+	from mtr_views.retained_users_ctes ruc 
+	where date >= '2022-03-01'
+        and date < '2023-01-01'
+	group by guid, date
+)
+
+-- initiatives
+, initiatives_full_ as (
+    SELECT 
+    	coalesce(guid, anonymous_id) as ddna_id
+        , anonymous_id
+		, guid as user_id
+		, received_at
+		, country
+		, device_type
+		, null as channel
+		, null as source 
+		, null as medium
+		, language
+		, page_title as content_title
+		, context_page_path
+		, null as page_section
+		, null as content_id
+		, null as sport -- add sport proposition
+		, null as athlete
+        , coalesce(LOWER(nullif(entry_point_type, '')), NULLIF(split_part(regexp_substr(sso_entry_point, 'entry_point_type=[a-zA-Z_0-9]+'), '=', 2), '')) AS entry_point_type
+        , event
+        , case when event in ('signed_up', 'newsletter_sign_up') then 1 else 0 end as signup_event
+        , row_number() over (partition by coalesce(guid, anonymous_id), signup_event order by received_at) as rk
+    FROM mtr_views.signup_steps ss
+    where received_at >= '2022-03-01'
+        and received_at < '2023-01-01'
+        and event <> 'signing_modal_clicked'
+        and platform = 'Web'
+        and anonymous_id NOT LIKE '%anonymous_user%'
+)
+
+-- pvp
+, popups_ as (
+    SELECT 
+    	coalesce(guid, anonymous_id) as ddna_id
+        , anonymous_id
+		, guid as user_id
+		, received_at
+		, country
+		, device_type
+		, null as channel
+		, null as source 
+		, null as medium
+		, language
+		, context_page_title as content_title
+		, context_page_path
+		, null as page_section
+		, null as content_id
+		, sport
+		, null as athlete
+		, 'pop_up'::text as entry_point_type
+		, 'pop_up_shown'::text as  event
+    FROM mtr_views.pvp_popups pp
+    where received_at >= '2022-03-01'
+        and received_at < '2023-01-01'
+        and anonymous_id NOT LIKE '%anonymous_user%'
+)
+
+-- reg wall
+, reg_wall_ as ( 
+	SELECT 
+    	coalesce(user_id, anonymous_id) as ddna_id
+        , anonymous_id
+		, user_id
+		, received_at
+		, country
+		, device_type
+		, null as channel
+		, null as source 
+		, null as medium
+		, language_ as language
+		, content_title
+		, context_page_path
+		, page_section
+		, content_id
+		, sport
+		, athlete
+		, 'video_reg_wall'::text as entry_point_type
+		, 'reg_wall_shown'::text as  event
+	from mtr_views.reg_wall_steps rws 
+	where received_at >= '2022-03-01'
+        and received_at < '2023-01-01'
+		and event = 'Reg Wall Shown'
+		and anonymous_id NOT LIKE '%anonymous_user%'
+)
+
+-- web users
+, web_users_ as (
+	select 
+		coalesce(user_id, anonymous_id) as ddna_id
+		, anonymous_id
+		, user_id
+		, received_at
+		, country
+		, device_type
+		, channel
+		, source 
+		, medium
+		, language
+		, content_title
+		, context_page_path
+		, page_section
+		, content_id
+		, sport
+		, athlete
+		, null as entry_point_type
+		, replace(lower(event), ' ', '_') as event
+	from mtr_views.olympics_all oa 
+	where date >= '2022-03-01'
+        and date < '2023-01-01'
+        and operated = 'IOC'
+	    and anonymous_id NOT LIKE '%anonymous_user%'
+	    and shared_anonymous_id IS FALSE
+	    and page_type <> 'Amp'
+        and platform = 'Web'
+)
+
+-- top country per user 
+, user_country_ as (
+	select 
+		ddna_id as guid
+		, country
+		, count(*) as events
+		, row_number() over (partition by ddna_id order by events desc) as rk
+	from web_users_
+	where country is not null
+	group by ddna_id, country
+)
+
+-- join all the event tables
+, combined_ as (
+	select *
+	from web_users_
+	
+	union all
+	
+	select *
+	from popups_
+	
+	union all
+	
+	select *
+	from reg_wall_
+	
+	union all
+	
+	select  
+    	ddna_id
+        , anonymous_id
+		, user_id
+		, received_at
+		, country
+		, device_type
+		, channel
+		, source 
+		, medium
+		, language
+		, content_title
+		, context_page_path
+		, page_section
+		, content_id
+		, sport -- add sport proposition
+		, athlete
+        , entry_point_type
+        , event
+	from initiatives_full_
+	where not (rk > 1 
+		and signup_event = 1)
+)
+
+-- get total days of visit
+, days_ranked_ as (
+	SELECT
+		ddna_id
+		, trunc(received_at) as date
+		, row_number() OVER (PARTITION BY ddna_id ORDER BY trunc(received_at)) AS day_of_visit
+	FROM combined_
+	GROUP BY ddna_id, trunc(received_at)
+)
+
+-- get the total visits of user
+, total_visits_ as (
+	select 
+		ddna_id
+		, date 
+		, day_of_visit
+		, max(day_of_visit) over (partition by ddna_id) as days_with_a_visit
+	from days_ranked_
+)
+
+-- event tags from cdr_content_extraction
+, cdr_ as (
+	select 
+		id as content_id
+		, events_tags
+	from cdr_content_extraction.content
+	group by id, events_tags
+)
+
+-- gather event dates
+, p2024_qualifier_tracking_ as ( 
+	select 
+		start_date
+		, end_date
+	from nullooma.p2024_qualifier_tracking
+)
+
+-- filter by only event dates
+, filter_event_dates_ as (
+	SELECT
+  		c.date_datetime as event_date
+  		, true as is_event
+	FROM p2024_qualifier_tracking_ d
+	JOIN calendar c
+		on true
+	where c.date_datetime BETWEEN d.start_date AND d.end_date
+)
+
+-- transformations
+, last_event_ as (
+	select 
+		c.*
+		, uc.country as country_clean
+		, lag(received_at, 1) over (partition by ddna_id order by received_at) as last_event
+	from combined_ c
+	left join user_country_ uc 
+		on (c.ddna_id = uc.guid
+			and uc.rk = 1
+			and uc.country is not null)
+)
+
+-- checks for new sessions per user
+, is_new_session_ as (
+	select 
+		le.*
+		, datediff('min', last_event, received_at)::float as min_since_last_event
+		, case when last_event is null or min_since_last_event / 60 > 12 then 1 else 0 end as is_new_session
+		, case when event in ('signed_up', 'newsletter_sign_up') then 1 end as is_acquired_event
+	from last_event_ le
+)
+
+-- creates a session id
+, session_id_ as (
+	select 
+		ins.*
+		, sum(is_new_session) over (partition by ddna_id order by received_at rows unbounded preceding) as session_id
+		, sum(is_acquired_event) over (partition by ddna_id order by received_at rows unbounded preceding) as has_been_acquired
+	from is_new_session_ ins
+)
+
+-- forward fill values in session
+, data_ffill_ as (
+	select 
+		si.*
+		, trunc(received_at) as date
+		, first_value(channel IGNORE NULLS) over (partition by ddna_id, session_id order by received_at rows unbounded preceding) as first_channel_ffill
+		, first_value(source IGNORE NULLS) over (partition by ddna_id, session_id order by received_at rows unbounded preceding) as first_source_ffill
+		, first_value(medium IGNORE NULLS) over (partition by ddna_id, session_id order by received_at rows unbounded preceding) as first_medium_ffill
+		, datediff('sec', min(received_at) over (partition by ddna_id, session_id), max(received_at) over (partition by ddna_id, session_id))::float / 60 as session_duration_min
+		, max(is_acquired_event) over (partition by ddna_id, session_id) as is_acquired_session
+		, row_number() over (partition by ddna_id, session_id order by received_at) as session_event
+		, row_number() over (partition by ddna_id order by received_at) as lifetime_event
+	from session_id_ si
+)
+
+-- finalize table
+select 
+	ffill.ddna_id
+	, ffill.date
+	, received_at
+	, to_char(received_at , 'Day') as day_of_week
+	, case when to_char(received_at , 'Day') in ('Saturday', 'Sunday') then true else false end as is_weekend
+	, last_event
+	, min_since_last_event
+	, session_id
+	, session_duration_min
+	, country_clean as country
+	, device_type
+	, coalesce(first_channel_ffill, first_value(channel) over (partition by ffill.ddna_id, session_id order by received_at desc rows unbounded preceding)) as channel
+	, coalesce(first_source_ffill, first_value(source) over (partition by ffill.ddna_id, session_id order by received_at desc rows unbounded preceding)) as source
+	, coalesce(first_medium_ffill, first_value(medium) over (partition by ffill.ddna_id, session_id order by received_at desc rows unbounded preceding)) as medium
+	, language 
+	, content_title
+	, context_page_path
+	, page_section
+	, ffill.content_id
+	, sport
+	, athlete
+	, events_tags
+	, entry_point_type
+	, event
+	, is_new_session::bool
+	, case when is_acquired_event = 1 then true else false end as is_acquired_event
+	, case when has_been_acquired = 1 then true else false end as has_been_acquired 
+	, case when is_acquired_session = 1 then true else false end as is_acquired_session 
+	, session_event as event_number_session
+	, lifetime_event as event_number_lifetime
+	, case when r.date is not null then true else false end as is_retained_visit
+	, lead(page_section, 1) over (partition by ffill.ddna_id order by received_at) as next_page_section
+	, lead(event, 1) over (partition by ffill.ddna_id order by received_at) as next_event
+	, case when page_section <> lead(page_section, 1) over (partition by ffill.ddna_id order by received_at) then true else false end as switched_page_sections
+	, case when event <> lead(event, 1) over (partition by ffill.ddna_id order by received_at) then true else false end as switched_event
+	, day_of_visit
+	, days_with_a_visit
+	, case when (session_id > 1 and is_acquired_session is null and has_been_acquired is null) then true 
+	  else false 
+	  end as is_returned_not_acquired
+	, is_event
+from data_ffill_ ffill
+left join retained_ r 
+	on (ffill.ddna_id = r.guid
+		and ffill.date = r.date)
+left join total_visits_ tv 
+	on (ffill.ddna_id = tv.ddna_id
+		and ffill.date = tv.date)
+left join cdr_ cdr 
+	on (ffill.content_id = cdr.content_id)
+left join filter_event_dates_ fed 
+	on (ffill.date = fed.event_date)
+order by ddna_id, received_at
+limit 100;
